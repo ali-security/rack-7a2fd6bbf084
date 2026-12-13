@@ -29,6 +29,43 @@ describe Rack::Multipart do
     File.join(File.dirname(__FILE__), "multipart", name.to_s)
   end
 
+  def with_multipart_limit(limit)
+    previous = Rack::Multipart::Parser.send(:const_get, :PARSER_BYTESIZE_LIMIT)
+    begin
+      Rack::Multipart::Parser.send(:remove_const, :PARSER_BYTESIZE_LIMIT)
+      Rack::Multipart::Parser.const_set(:PARSER_BYTESIZE_LIMIT, limit)
+      yield
+    ensure
+      Rack::Multipart::Parser.send(:remove_const, :PARSER_BYTESIZE_LIMIT)
+      Rack::Multipart::Parser.const_set(:PARSER_BYTESIZE_LIMIT, previous)
+    end
+  end
+
+  def parse_respecting_encoding(env, &respect)
+    parser = Class.new(Rack::Multipart::Parser) do
+      define_method(:respect_requested_encoding?, &respect)
+      private :respect_requested_encoding?
+    end
+    env = Rack::MockRequest.env_for("/", env)
+    parser.parse(env["rack.input"], env["CONTENT_LENGTH"].to_i, env["CONTENT_TYPE"],
+      Rack::Multipart::Parser::TEMPFILE_FACTORY, Rack::Multipart::Parser::BUFSIZE,
+      Rack::Utils.default_query_parser).params
+  end
+
+  def with_recorded_encoding_find
+    names = []
+    encoding = Class.new(Encoding) do
+      define_singleton_method(:find) do |name|
+        names << name
+        super(name)
+      end
+    end
+    Rack::Multipart::Parser.const_set(:Encoding, encoding)
+    yield names
+  ensure
+    Rack::Multipart::Parser.send(:remove_const, :Encoding)
+  end
+
   it "returns nil if the content type is not multipart" do
     env = Rack::MockRequest.env_for("/", "CONTENT_TYPE" => 'application/x-www-form-urlencoded', :input => "")
     Rack::Multipart.parse_multipart(env).must_be_nil
@@ -39,6 +76,164 @@ describe Rack::Multipart do
     lambda {
       Rack::Multipart.parse_multipart(env)
     }.must_raise Rack::Multipart::BoundaryTooLongError
+  end
+
+  it "raises an exception if there are multiple boundries" do
+    env = multipart_fixture(:content_type_and_no_filename)
+    env["CONTENT_TYPE"] += "; Boundary=FooBar42x"
+    env = Rack::MockRequest.env_for("/", env)
+    lambda {
+      Rack::Multipart.parse_multipart(env)
+    }.must_raise Rack::Multipart::BoundaryTooLongError
+
+    env = multipart_fixture(:content_type_and_no_filename)
+    env["CONTENT_TYPE"] = "#{env["CONTENT_TYPE"].sub("boundary=", "boundary =")}; Boundary=FooBar42x"
+    env = Rack::MockRequest.env_for("/", env)
+    lambda {
+      Rack::Multipart.parse_multipart(env)
+    }.must_raise Rack::Multipart::Error
+
+    env = multipart_fixture(:content_type_and_no_filename)
+    env["CONTENT_TYPE"] = "#{env["CONTENT_TYPE"].sub("boundary=", "boundary =")}; Boundary =FooBar42x"
+    env = Rack::MockRequest.env_for("/", env)
+    lambda {
+      Rack::Multipart.parse_multipart(env)
+    }.must_raise Rack::Multipart::Error
+  end
+
+  it "raises an exception if a boundary parameter precedes the one that is parsed" do
+    [
+      'multipart/form-data; boundary=; boundary=AaB03x',
+      'multipart/form-data; boundary=""; boundary=AaB03x',
+      'multipart/form-data; boundary=;boundary=AaB03x',
+      "multipart/form-data; boundary=AaB03x; boundary*=utf-8''Zzz",
+      "multipart/form-data; boundary*=utf-8''Zzz; boundary=AaB03x",
+      'multipart/form-data; boundary=AaB03x; boundary*0=Zz; boundary*1=z',
+      'multipart/form-data; boundary*0=Zz; boundary*1=z; boundary=AaB03x',
+      "multipart/form-data; boundary=AaB03x; boundary*0*=utf-8''Zz; boundary*1=z",
+      'multipart/form-data; BOUNDARY=AaB03x; Boundary*=Zzz',
+    ].each do |content_type|
+      env = multipart_fixture(:content_type_and_no_filename)
+      env["CONTENT_TYPE"] = content_type
+      env = Rack::MockRequest.env_for("/", env)
+      lambda {
+        Rack::Multipart.parse_multipart(env)
+      }.must_raise Rack::Multipart::BoundaryTooLongError, content_type
+    end
+  end
+
+  it "parses multipart upload with parameters after the boundary" do
+    env = multipart_fixture(:content_type_and_no_filename)
+    env["CONTENT_TYPE"] += "; charset=utf-8"
+    env = Rack::MockRequest.env_for("/", env)
+    Rack::Multipart.parse_multipart(env)["text"].must_equal "contents"
+  end
+
+  it "parses a single boundary parameter" do
+    {
+      'multipart/form-data; boundary=AaB03x; charset=utf-8' => 'AaB03x',
+      'multipart/form-data; boundary="AaB03x"; charset=utf-8' => 'AaB03x',
+      'multipart/form-data; boundary="a\"b"' => 'a"b',
+      'multipart/form-data; boundary="a\\\\"' => 'a\\',
+      'multipart/form-data; boundary="a\\;"' => 'a;',
+      'multipart/form-data; boundary="AaB03x,1"' => 'AaB03x,1',
+      'multipart/form-data; boundary="AaB03x;1"' => 'AaB03x;1',
+      'multipart/form-data; boundary=AaB03x ; charset=utf-8' => 'AaB03x',
+      'multipart/form-data; x-boundary=other; boundary=AaB03x' => 'AaB03x',
+      'multipart/form-data; foo.boundary=other; boundary=AaB03x' => 'AaB03x',
+      'multipart/form-data; name="x;boundary=other"; boundary=AaB03x' => 'AaB03x',
+      'multipart/form-data; name="a\";boundary=other"; boundary=AaB03x' => 'AaB03x',
+    }.each do |content_type, boundary|
+      Rack::Multipart::Parser.parse_boundary(content_type.b).must_equal boundary, content_type
+    end
+  end
+
+  it "does not use a boundary from a parameter not named boundary" do
+    [
+      'multipart/form-data; x-boundary=other',
+      'multipart/form-data; foo.boundary=other',
+      'multipart/form-data; name="x;boundary=other"',
+      'multipart/form-data; name="a\";boundary=other"',
+      'multipart/form-data; name=" boundary=other"',
+      "multipart/form-data; boundary*=utf-8''Zzz",
+    ].each do |content_type|
+      Rack::Multipart::Parser.parse_boundary(content_type.b).must_be_nil content_type
+    end
+  end
+
+  it "raises an exception for a boundary parameter combined with an RFC 2231 boundary parameter" do
+    [
+      "multipart/form-data; boundary=AaB03x; boundary*=utf-8''Zzz",
+      "multipart/form-data; boundary*=utf-8''Zzz; boundary=AaB03x",
+      'multipart/form-data; boundary=AaB03x; boundary*0=Zz; boundary*1=z',
+      'multipart/form-data; boundary*0=Zz; boundary*1=z; boundary=AaB03x',
+      'multipart/form-data; boundary*0=Zz; boundary*1=z',
+    ].each do |content_type|
+      lambda {
+        Rack::Multipart::Parser.parse_boundary(content_type.b)
+      }.must_raise Rack::Multipart::BoundaryTooLongError, content_type
+    end
+  end
+
+  it "raises an exception for an invalid boundary parameter" do
+    [
+      'multipart/form-data; boundary=',
+      'multipart/form-data; boundary=""',
+      'multipart/form-data; boundary="AaB03x"junk',
+      'multipart/form-data; boundary=a"b',
+      'multipart/form-data; boundary=a,b',
+      "multipart/form-data; boundary=a\0b",
+      'multipart/form-data; boundary= AaB03x',
+      'multipart/form-data; x=boundary=AaB03x',
+      'multipart/form-data; charset=utf-8 boundary=AaB03x',
+    ].each do |content_type|
+      lambda {
+        Rack::Multipart::Parser.parse_boundary(content_type.b)
+      }.must_raise Rack::Multipart::Error, content_type
+    end
+  end
+
+  it "raises an exception if Content-Length exceeds total bytesize limit" do
+    with_multipart_limit(1024) do
+      env = Rack::MockRequest.env_for("/",
+        "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
+        "CONTENT_LENGTH" => "2048",
+        :input => StringIO.new("--AaB03x--\r\n"))
+
+      lambda {
+        Rack::Multipart.parse_multipart(env)
+      }.must_raise(Rack::Multipart::Error)
+    end
+  end
+
+  it "allows requests within the total bytesize limit" do
+    with_multipart_limit(1024 * 1024) do
+      env = Rack::MockRequest.env_for("/", multipart_fixture(:text))
+      params = Rack::Multipart.parse_multipart(env)
+      params["submit-name"].must_equal "Larry"
+    end
+  end
+
+  it "skips total bytesize check when there is no limit" do
+    with_multipart_limit(nil) do
+      env = Rack::MockRequest.env_for("/", multipart_fixture(:text))
+      params = Rack::Multipart.parse_multipart(env)
+      params["submit-name"].must_equal "Larry"
+    end
+  end
+
+  it "enforces total bytesize limit during streaming when Content-Length is absent" do
+    with_multipart_limit(1) do
+      # Even without Content-Length, the streaming check catches oversized uploads
+      fixture = multipart_fixture(:text)
+      fixture.delete("CONTENT_LENGTH")
+      env = Rack::MockRequest.env_for("/", fixture)
+      env.delete("CONTENT_LENGTH")
+
+      lambda {
+        Rack::Multipart.parse_multipart(env)
+      }.must_raise Rack::Multipart::Error
+    end
   end
 
   it "raises a bad request exception if no body is given but content type indicates a multipart body" do
@@ -111,6 +306,120 @@ describe Rack::Multipart do
     # content-type charset is the right thing to do.  We should revisit this.
     params.keys.each do |key|
       key.encoding.must_equal Encoding::BINARY
+    end
+  end
+
+  it "does not call Encoding.find for unknown charsets" do
+    body = "--boundary\r\nContent-Disposition: form-data; name=\"text\"\r\nContent-Type: text/plain; charset=unknown; charset=US-ASCII; charset=unknown\r\n\r\ncontents\r\n--boundary--\r\n"
+    env = Rack::MockRequest.env_for("/", {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=boundary",
+      "CONTENT_LENGTH" => body.bytesize.to_s,
+      :input => StringIO.new(body)
+    })
+    with_recorded_encoding_find do |names|
+      params = Rack::Multipart.parse_multipart(env)
+      params["text"].encoding.must_equal Encoding::BINARY
+      names.must_equal ["US-ASCII"]
+    end
+  end
+
+  it "does not call Encoding.find for unknown filename* charsets" do
+    body = "--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename*=unknown''a.txt\r\nContent-Type: text/plain\r\n\r\ncontents\r\n--boundary\r\nContent-Disposition: form-data; name=\"file2\"; filename*=US-ASCII''b.txt\r\nContent-Type: text/plain\r\n\r\ncontents\r\n--boundary--\r\n"
+    env = Rack::MockRequest.env_for("/", {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=boundary",
+      "CONTENT_LENGTH" => body.bytesize.to_s,
+      :input => StringIO.new(body)
+    })
+    with_recorded_encoding_find do |names|
+      params = Rack::Multipart.parse_multipart(env)
+      params["file"][:filename].must_equal "a.txt"
+      params["file"][:filename].encoding.must_equal Encoding::BINARY
+      params["file2"][:filename].must_equal "b.txt"
+      params["file2"][:filename].encoding.must_equal Encoding::US_ASCII
+      names.must_equal ["US-ASCII"]
+    end
+  end
+
+  it "does not raise for a filename* without a charset" do
+    { "filename*=" => nil, "filename*=\"\"" => nil, "filename*=''a.txt" => "a.txt" }.each do |param, filename|
+      body = "--boundary\r\nContent-Disposition: form-data; name=\"file\"; #{param}\r\nContent-Type: text/plain\r\n\r\ncontents\r\n--boundary--\r\n"
+      env = Rack::MockRequest.env_for("/", {
+        "CONTENT_TYPE" => "multipart/form-data; boundary=boundary",
+        "CONTENT_LENGTH" => body.bytesize.to_s,
+        :input => StringIO.new(body)
+      })
+      with_recorded_encoding_find do |names|
+        params = Rack::Multipart.parse_multipart(env)
+        if filename
+          params["file"][:filename].must_equal filename
+          params["file"][:filename].encoding.must_equal Encoding::BINARY
+        else
+          # An empty filename drops the part; before the fix this raised TypeError.
+          params["file"].must_be_nil
+        end
+        names.must_be_empty
+      end
+    end
+  end
+
+  it "sets BINARY encoding if respect_requested_encoding? returns false for the charset" do
+    encodings = []
+    params = parse_respecting_encoding(multipart_fixture(:content_type_and_no_filename)) { |enc| encodings << enc; enc != "US-ASCII" }
+    encodings.must_equal ["US-ASCII"]
+    params["text"].must_equal "contents"
+    params["text"].encoding.must_equal Encoding::BINARY
+  end
+
+  it "sets BINARY encoding if respect_requested_encoding? returns true for an unknown charset" do
+    params = parse_respecting_encoding(multipart_fixture(:content_type_and_unknown_charset)) { |enc| true }
+    params["text"].must_equal "contents"
+    params["text"].encoding.must_equal Encoding::BINARY
+  end
+
+  it "sets BINARY encoding for charsets that are not valid encoding names" do
+    ["\xff\xfeUTF-8", "UTF-8\xc3\xa9", "UTF-8\u212a", "\u0130SO-8859-1", "ut\xfff-8", "\xef\xbb\xbfutf-8"].each do |charset|
+      body = "--boundary\r\nContent-Disposition: form-data; name=\"text\"\r\nContent-Type: text/plain; charset=#{charset.b}\r\n\r\ncontents\r\n--boundary--\r\n".b
+      env = Rack::MockRequest.env_for("/", {
+        "CONTENT_TYPE" => "multipart/form-data; boundary=boundary",
+        "CONTENT_LENGTH" => body.bytesize.to_s,
+        :input => StringIO.new(body)
+      })
+      with_recorded_encoding_find do |names|
+        params = Rack::Multipart.parse_multipart(env)
+        params["text"].must_equal "contents"
+        params["text"].encoding.must_equal Encoding::BINARY
+        names.must_be_empty
+      end
+    end
+  end
+
+  it "does not raise in respect_requested_encoding? for nil or strings in incompatible encodings" do
+    parser = Rack::Multipart::Parser.allocate
+    parser.send(:respect_requested_encoding?, nil).must_equal false
+    parser.send(:respect_requested_encoding?, "").must_equal false
+    parser.send(:respect_requested_encoding?, "UTF-8".dup.force_encoding("ISO-2022-JP")).must_equal true
+    parser.send(:respect_requested_encoding?, "UTF-8".dup.force_encoding("UTF-7")).must_equal true
+    parser.send(:respect_requested_encoding?, "UTF-8\x81".dup.force_encoding("Shift_JIS")).must_equal false
+    parser.send(:respect_requested_encoding?, "UTF-8".encode("UTF-16LE")).must_equal false
+    parser.send(:respect_requested_encoding?, "UTF-8\xff".dup.force_encoding("UTF-8")).must_equal false
+  end
+
+  it "sets BINARY encoding for the internal charset if there is no default internal encoding" do
+    body = "--boundary\r\nContent-Disposition: form-data; name=\"text\"\r\nContent-Type: text/plain; charset=internal\r\n\r\ncontents\r\n--boundary--\r\n"
+    env = Rack::MockRequest.env_for("/", {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=boundary",
+      "CONTENT_LENGTH" => body.bytesize.to_s,
+      :input => StringIO.new(body)
+    })
+    default_internal = Encoding.default_internal
+    verbose, $VERBOSE = $VERBOSE, nil
+    begin
+      Encoding.default_internal = nil
+      params = Rack::Multipart.parse_multipart(env)
+      params["text"].encoding.must_equal Encoding::BINARY
+    ensure
+      Encoding.default_internal = default_internal
+      $VERBOSE = verbose
     end
   end
 
@@ -197,11 +506,269 @@ describe Rack::Multipart do
     env = Rack::MockRequest.env_for '/', fixture
     lambda {
       Rack::Multipart.parse_multipart(env)
-    }.must_raise Rack::Multipart::EmptyContentError
+    }.must_raise Rack::Multipart::Error
     rd.close
 
     err = thr.value
     err.must_be_instance_of Errno::EPIPE
+    wr.close
+  end
+
+  it "rejects excessive data before boundary" do
+    rd, wr = IO.pipe
+    def rd.rewind; end
+    wr.sync = true
+
+    thr = Thread.new do
+      begin
+        longer = "0123456789" * 1024 * 1024
+        (1024 * 1024).times do
+           wr.write(longer)
+        end
+
+        wr.write("\r\n\r\n--AaB03x")
+        wr.write("\r\n")
+        wr.write('content-disposition: form-data; name="a"; filename="a.txt"')
+        wr.write("\r\n")
+        wr.write("content-type: text/plain\r\n")
+        wr.write("\r\na")
+        wr.write("--AaB03x--\r\n")
+        wr.close
+      rescue => err # this is EPIPE if Rack shuts us down
+        err
+      end
+    end
+
+    fixture = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
+      "CONTENT_LENGTH" => (1024 * 1024 * 8).to_s,
+      :input => rd,
+    }
+
+    env = Rack::MockRequest.env_for '/', fixture
+    lambda {
+      Rack::Multipart.parse_multipart(env)
+    }.must_raise(Rack::Multipart::Error).message.must_equal "multipart boundary not found within limit"
+    rd.close
+
+    err = thr.value
+    err.must_be_instance_of Errno::EPIPE
+    wr.close
+  end
+
+  it "rejects excessive mime header size" do
+    rd, wr = IO.pipe
+    def rd.rewind; end
+    wr.sync = true
+
+    thr = Thread.new do
+      begin
+        wr.write("\r\n\r\n--AaB03x")
+        wr.write("\r\n")
+        wr.write('content-disposition: form-data; name="a"; filename="a.txt"')
+        wr.write("\r\n")
+        wr.write("content-type: text/plain\r\n")
+        longer = "0123456789" * 1024 * 1024
+        (1024 * 1024).times do
+          wr.write(longer)
+        end
+        wr.write("\r\na")
+        wr.write("--AaB03x--\r\n")
+        wr.close
+      rescue => err # this is EPIPE if Rack shuts us down
+        err
+      end
+    end
+
+    fixture = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
+      "CONTENT_LENGTH" => (1024 * 1024 * 8).to_s,
+      :input => rd,
+    }
+
+    env = Rack::MockRequest.env_for '/', fixture
+    lambda {
+      Rack::Multipart.parse_multipart(env)
+    }.must_raise(Rack::Multipart::Error).message.must_equal "multipart mime part header too large"
+    rd.close
+
+    err = thr.value
+    err.must_be_instance_of Errno::EPIPE
+    wr.close
+  end
+
+  it "parses when the MIME head terminator straddles the BUFSIZE boundary" do
+    boundary = '------WebKitFormBoundaryysVLFAjttLkewYBx'
+
+    data = StringIO.new
+    data.write("--#{boundary}")
+    data.write("\r\n")
+
+    data.write('content-disposition: form-data; name="a"')
+    data.write("\r\n")
+    data.write("\r\n")
+    # Fill to the end of the first 1MB chunk so the header's `\r\n` is in the next chunk.
+    data.write("0" * (1024 * 1024 - 174))
+    data.write("\r\n")
+    data.write("--#{boundary}")
+    data.write("\r\n")
+    data.write('content-disposition: form-data; name="b"')
+    # First 1MB chunk separator is here
+    data.write("\r\n")
+    data.write("\r\n")
+    data.write("0" * (1024 * 1024 - 88))
+    data.write("\r\n")
+    data.write("--#{boundary}")
+    data.write("\r\n")
+    data.write('content-disposition: form-data; name="c"')
+    # Second 1MB chunk separator is here
+    data.write("\r\n")
+    data.write("\r\n")
+    data.write("hello")
+    data.write("\r\n")
+    data.write("--#{boundary}--\r\n")
+    data.rewind
+
+    fixture = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=#{boundary}",
+      "CONTENT_LENGTH" => data.length.to_s,
+      :input => data,
+    }
+
+    env = Rack::MockRequest.env_for '/', fixture
+    Rack::Multipart.parse_multipart(env).keys.must_equal(["a", "b", "c"])
+  end
+
+  { "inside a MIME head" => 10, "at the start of a MIME body" => 0 }.each do |position, offset|
+    it "does not retain parsed parts when reads end #{position}" do
+      boundary = "AaB03x"
+      bufsize = 1024
+      delimiter = "\r\n--#{boundary}\r\n"
+      names = ("a00".."a63").to_a
+      heads = names.map { |name| %(content-disposition: form-data; name="#{name}"\r\n\r\n) }
+      body = "0" * (bufsize - delimiter.bytesize - heads.first.bytesize)
+
+      # Each part is one read long, so each read ends `offset` bytes before a body
+      data = "x" * (bufsize - delimiter.bytesize - heads.first.bytesize + offset)
+      heads.each { |head| data << delimiter << head << body }
+      data << "\r\n--#{boundary}--\r\n"
+
+      parser = Rack::Multipart::Parser.new(boundary, Rack::Multipart::Parser::TEMPFILE_FACTORY, bufsize, Rack::Utils.default_query_parser)
+      parser.parse(StringIO.new(data))
+      parser.result.params.keys.must_equal names
+      parser.instance_variable_get(:@sbuf).string.bytesize.must_be :<, 2 * bufsize
+    end
+  end
+
+  it "rejects excessive buffered mime data size in a single parameter" do
+    rd, wr = IO.pipe
+    def rd.rewind; end
+    wr.sync = true
+
+    thr = Thread.new do
+      begin
+        wr.write("--AaB03x")
+        wr.write("\r\n")
+        wr.write('content-disposition: form-data; name="a"')
+        wr.write("\r\n")
+        wr.write("content-type: text/plain\r\n")
+        wr.write("\r\n")
+        wr.write("0" * 17 * 1024 * 1024)
+        wr.write("--AaB03x--\r\n")
+        wr.close
+        true
+      rescue Errno::EPIPE
+        # Expected when the reader closes due to size limit violation
+        true
+      end
+    end
+
+    fixture = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
+      "CONTENT_LENGTH" => (18 * 1024 * 1024).to_s,
+      :input => rd,
+    }
+
+    env = Rack::MockRequest.env_for '/', fixture
+    lambda {
+      Rack::Multipart.parse_multipart(env)
+    }.must_raise(Rack::Multipart::Error).message.must_equal "multipart data over retained size limit"
+    rd.close
+
+    thr.value.must_equal true
+    wr.close
+  end
+
+  it "rejects excessive buffered mime data size when split into multiple parameters" do
+    rd, wr = IO.pipe
+    def rd.rewind; end
+    wr.sync = true
+
+    thr = Thread.new do
+      begin
+        4.times do |i|
+          wr.write("\r\n--AaB03x")
+          wr.write("\r\n")
+          wr.write("content-disposition: form-data; name=\"a#{i}\"")
+          wr.write("\r\n")
+          wr.write("content-type: text/plain\r\n")
+          wr.write("\r\n")
+          wr.write("0" * 4 * 1024 * 1024)
+        end
+        wr.write("\r\n--AaB03x--\r\n")
+        wr.close
+        true
+      rescue Errno::EPIPE
+        # Expected when the reader closes due to size limit violation
+        true
+      end
+    end
+
+    fixture = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
+      "CONTENT_LENGTH" => (17 * 1024 * 1024).to_s,
+      :input => rd,
+    }
+
+    env = Rack::MockRequest.env_for '/', fixture
+    lambda {
+      Rack::Multipart.parse_multipart(env).keys
+    }.must_raise(Rack::Multipart::Error).message.must_equal "multipart data over retained size limit"
+    rd.close
+
+    thr.value.must_equal true
+    wr.close
+  end
+
+  it "allows large nonbuffered mime parameters" do
+    rd, wr = IO.pipe
+    def rd.rewind; end
+    wr.sync = true
+
+    thr = Thread.new do
+      wr.write("\r\n\r\n--AaB03x")
+      wr.write("\r\n")
+      wr.write('content-disposition: form-data; name="a"; filename="a.txt"')
+      wr.write("\r\n")
+      wr.write("content-type: text/plain\r\n")
+      wr.write("\r\n")
+      wr.write("0" * 16 * 1024 * 1024)
+      wr.write("\r\n--AaB03x--\r\n")
+      wr.close
+      true
+    end
+
+    fixture = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
+      "CONTENT_LENGTH" => (17 * 1024 * 1024).to_s,
+      :input => rd,
+    }
+
+    env = Rack::MockRequest.env_for '/', fixture
+    Rack::Multipart.parse_multipart(env)['a'][:tempfile].read.bytesize.must_equal(16 * 1024 * 1024)
+    rd.close
+
+    thr.value.must_equal true
     wr.close
   end
 
@@ -334,7 +901,51 @@ describe Rack::Multipart do
 
   it "ignores content-disposition values over to 1536 bytes" do
     x = content_disposition_parse.call("a=#{'a'*1510}; filename=\"bar\"; name=\"file\"")
-    x.must_equal "text/plain"=>[""]
+    x.must_equal "application/pdf"=>[""]
+  end
+
+  quoted_escape_test_parse = lambda do |parts, escapes_per_part|
+    boundary = '---------------------------932620571087722842402766118'
+    escaped_quotes = '\\"' * (escapes_per_part/2)
+    unescaped_quotes = '"' * (escapes_per_part/2)
+
+    data = StringIO.new
+    parts.times do |i|
+      data.write("--#{boundary}")
+      data.write("\r\n")
+      data.write("Content-Disposition: form-data; name=\"a#{i}#{escaped_quotes}\" filename=\"b#{i}#{escaped_quotes}\"")
+      data.write("\r\n")
+      data.write("content-type:application/pdf\r\n")
+      data.write("\r\n")
+      data.write("--#{boundary}--\r\n")
+    end
+    data.rewind
+
+    fixture = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=#{boundary}",
+      "CONTENT_LENGTH" => data.length.to_s,
+      :input => data,
+    }
+
+    env = Rack::MockRequest.env_for '/', fixture
+    [Rack::Multipart.parse_multipart(env), unescaped_quotes]
+  end
+
+  it "allows up to 8192 quoted escapes during parsing" do
+    parts = 32
+    x, unescaped_quotes = quoted_escape_test_parse.call(parts, 256)
+    x.keys.must_equal Array.new(parts) {|i| "a#{i}#{unescaped_quotes}" }
+    parts.times do |i|
+      key = "a#{i}#{unescaped_quotes}"
+      v = x[key]
+      v[:filename].must_equal "b#{i}#{unescaped_quotes}"
+      v[:name].must_equal key
+    end
+  end
+
+  it "disallows more than 8192 quoted escapes during parsing" do
+    proc{quoted_escape_test_parse.call(32, 258)}.must_raise Rack::Multipart::Error
+    proc{quoted_escape_test_parse.call(33, 256)}.must_raise Rack::Multipart::Error
   end
 
   it 'raises an EOF error on content-length mismatch' do
@@ -462,6 +1073,35 @@ describe Rack::Multipart do
       "content-type: text/plain\r\n"
     params["files"][:name].must_equal "files"
     params["files"][:tempfile].read.must_equal "contents"
+  end
+
+  it "parses multipart upload with boundary= inside quoted boundary" do
+    fixture = multipart_fixture(:quoted, %(",boundary=AaB03x"))
+    body = fixture[:input].read.gsub("AaB:03x", ",boundary=AaB03x")
+    fixture[:input] = StringIO.new(body)
+    fixture["CONTENT_LENGTH"] = body.bytesize.to_s
+    env = Rack::MockRequest.env_for("/", fixture)
+    params = Rack::Multipart.parse_multipart(env)
+    params["submit-name"].must_equal "Larry"
+    params["submit-name-with-content"].must_equal "Berry"
+    params["files"][:type].must_equal "text/plain"
+    params["files"][:filename].must_equal "file1.txt"
+    params["files"][:head].must_equal "content-disposition: form-data; " +
+      "name=\"files\"; filename=\"file1.txt\"\r\n" +
+      "content-type: text/plain\r\n"
+    params["files"][:name].must_equal "files"
+    params["files"][:tempfile].read.must_equal "contents"
+  end
+
+  it "does not parse parts delimited by a truncation of a quoted boundary" do
+    body = "--safe,X\r\ncontent-disposition: form-data; name=\"comment\"\r\n\r\nhello\r\n--safe,X--\r\n" \
+      "--safe\r\ncontent-disposition: form-data; name=\"upload\"; filename=\"shell.php\"\r\n\r\nsmuggled\r\n--safe--\r\n"
+    env = Rack::MockRequest.env_for("/",
+      "CONTENT_TYPE" => 'multipart/form-data; boundary="safe,X"',
+      "CONTENT_LENGTH" => body.bytesize.to_s,
+      :input => StringIO.new(body))
+    params = Rack::Multipart.parse_multipart(env)
+    params.must_equal "comment" => "hello"
   end
 
   it "parses multipart upload with a filename containing invalid characters" do
@@ -738,7 +1378,7 @@ content-type: image/jpeg\r
     input = File.read(multipart_file("bad_robots"))
 
     req = Rack::Request.new Rack::MockRequest.env_for("/",
-                      "CONTENT_TYPE" => "multipart/form-data, boundary=1yy3laWhgX31qpiHinh67wJXqKalukEUTvqTzmon",
+                      "CONTENT_TYPE" => "multipart/form-data; boundary=1yy3laWhgX31qpiHinh67wJXqKalukEUTvqTzmon",
                       "CONTENT_LENGTH" => input.size,
                       :input => input)
 
@@ -955,7 +1595,7 @@ true\r
     data = <<-EOF
 --AaB03x\r
 content-type: text/plain\r
-content-disposition: attachment; name="quoted\\\\chars\\"in\rname"\r
+content-disposition: attachment; name="quoted\\\\chars\\"in\tname"\r
 \r
 true\r
 --AaB03x--\r
@@ -968,7 +1608,7 @@ true\r
     }
     env = Rack::MockRequest.env_for("/", options)
     params = Rack::Multipart.parse_multipart(env)
-    params["quoted\\chars\"in\rname"].must_equal 'true'
+    params["quoted\\chars\"in\tname"].must_equal 'true'
   end
 
   it "supports mixed case metadata" do
@@ -1028,5 +1668,97 @@ content-type: image/png\r
     f = Tempfile.new("rack-logo")
     f.write(params["image/png"][0])
     f.length.must_equal 26473
+  end
+
+  it "prevents CRLF injection in parameter values via obs-fold" do
+    data = <<~EOF
+      --AaB03x\r
+      Content-Disposition: form-data; name="upload"; filename="test\r
+      \t.txt"\r
+      Content-Type: application/octet-stream;\r
+       name="file.php"\r
+      \r
+      <?php eval($_POST['x']); ?>\r
+      --AaB03x--\r
+    EOF
+
+    options = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
+      "CONTENT_LENGTH" => data.length.to_s,
+      :input => StringIO.new(data)
+    }
+    env = Rack::MockRequest.env_for("/", options)
+    params = Rack::Multipart.parse_multipart(env)
+    params["upload"][:filename].must_equal "test\t.txt"
+    params["upload"][:type].must_equal 'application/octet-stream; name="file.php"'
+  end
+
+  it "prevents CRLF injection in parameter names via obs-fold in Content-ID" do
+    data = <<~EOF
+      --AaB03x\r
+      Content-ID: injected-id\r
+       value\r
+      \r
+      payload\r
+      --AaB03x--\r
+    EOF
+
+    ["multipart/related", "multipart/form-data"].each do |content_type|
+      options = {
+        "CONTENT_TYPE" => "#{content_type}; boundary=AaB03x",
+        "CONTENT_LENGTH" => data.bytesize.to_s,
+        :input => StringIO.new(data.dup)
+      }
+      env = Rack::MockRequest.env_for("/", options)
+      params = Rack::Multipart.parse_multipart(env)
+      params.keys.must_equal ["injected-id value"]
+      params["injected-id value"].must_equal "payload"
+    end
+  end
+
+  it "prevents CRLF injection in parameter names via multiple obs-folds in Content-ID" do
+    data = <<~EOF
+      --AaB03x\r
+      Content-ID: injected\r
+      \t-id\r
+       value\r
+      \r
+      payload\r
+      --AaB03x--\r
+    EOF
+
+    options = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
+      "CONTENT_LENGTH" => data.bytesize.to_s,
+      :input => StringIO.new(data)
+    }
+    env = Rack::MockRequest.env_for("/", options)
+    params = Rack::Multipart.parse_multipart(env)
+    params.keys.must_equal ["injected\t-id value"]
+    params["injected\t-id value"].must_equal "payload"
+  end
+
+  it "prevents CRLF injection in parameter names via obs-fold in Content-ID when Content-Disposition is too long" do
+    disposition = "form-data; name=\"ignored\"; " + "a=b; " * 400
+    disposition.bytesize.must_be :>, 1536
+    data = <<~EOF
+      --AaB03x\r
+      Content-Disposition: #{disposition}\r
+      Content-ID: injected-id\r
+       value\r
+      \r
+      payload\r
+      --AaB03x--\r
+    EOF
+
+    options = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
+      "CONTENT_LENGTH" => data.bytesize.to_s,
+      :input => StringIO.new(data)
+    }
+    env = Rack::MockRequest.env_for("/", options)
+    params = Rack::Multipart.parse_multipart(env)
+    params.keys.must_equal ["injected-id value"]
+    params["injected-id value"].must_equal "payload"
   end
 end

@@ -46,7 +46,7 @@ describe Rack::Directory do
 
     res.must_be :ok?
     assert_includes(res.body, '<html><head>')
-    assert_includes(res.body, "href='cgi")
+    assert_includes(res.body, "href='./cgi")
   end
 
   it "serve directory indices" do
@@ -149,6 +149,73 @@ describe Rack::Directory do
     res.must_be :forbidden?
   end
 
+  it "not allow directory traversal via root prefix bypass" do
+    Dir.mktmpdir do |dir|
+      root = File.join(dir, "root")
+      outside = "#{root}_test"
+      FileUtils.mkdir_p(root)
+      FileUtils.mkdir_p(outside)
+      FileUtils.touch(File.join(outside, "test.txt"))
+
+      app = Rack::Directory.new(root)
+      res = Rack::MockRequest.new(app).get("/../#{File.basename(outside)}/")
+
+      res.must_be :forbidden?
+    end
+  end
+
+  it "not allow directory traversal via .. following a symlinked directory" do
+    Dir.mktmpdir do |dir|
+      root = File.join(dir, "root")
+      shared = File.join(dir, "shared")
+      FileUtils.mkdir_p(File.join(root, "assets"))
+      FileUtils.mkdir_p(File.join(shared, "system", "sub"))
+      FileUtils.mkdir_p(File.join(shared, "config"))
+      FileUtils.touch(File.join(shared, "system", "a.txt"))
+      FileUtils.touch(File.join(shared, "system", "sub", "b.txt"))
+      FileUtils.touch(File.join(shared, "config", "database.yml"))
+      File.symlink(File.join(shared, "system"), File.join(root, "system"))
+
+      # Distinct timestamps so the Parent Directory row can be attributed:
+      root_mtime = Time.utc(2000, 1, 1)
+      shared_mtime = Time.utc(2001, 1, 1)
+      File.utime(root_mtime, root_mtime, root)
+      File.utime(shared_mtime, shared_mtime, shared)
+
+      req = Rack::MockRequest.new(Rack::Lint.new(Rack::Directory.new(root)))
+
+      # The symlinked directory itself is still served:
+      res = req.get("/system/")
+      res.must_be :ok?
+      res.body.must_include "a.txt"
+
+      # Its Parent Directory row describes the root, not the parent of the link target:
+      parent_row = res.body[/<tr>.*Parent Directory.*<\/tr>/]
+      parent_row.must_include root_mtime.httpdate
+      parent_row.wont_include shared_mtime.httpdate
+
+      # .. after the symlink resolves to the root, not to the parent of the link target:
+      res = req.get("/system/../")
+      res.must_be :ok?
+      res.body.must_include "assets"
+      res.body.wont_include "config"
+
+      # .. inside the link target resolves to the link target, not to its sibling:
+      res = req.get("/system/sub/../")
+      res.must_be :ok?
+      res.body.must_include "a.txt"
+      res.body.wont_include "config"
+
+      res = req.get("/system/../config/")
+      res.must_be :not_found?
+      res.body.wont_include "database.yml"
+
+      res = req.get("/system/%2E%2E/config/")
+      res.must_be :not_found?
+      res.body.wont_include "database.yml"
+    end
+  end
+
   it "not allow dir globs" do
     Dir.mktmpdir do |dir|
       weirds = "uploads/.?/.?"
@@ -243,5 +310,28 @@ describe Rack::Directory do
 
     res.must_be :not_found?
     res.body.must_be :empty?
+  end
+
+  it "handles root paths containing regex metacharacters" do
+    Dir.mktmpdir do |tmpdir|
+      # Create a directory with a name that contains regex metacharacters:
+      root = File.join(tmpdir, "plus+root")
+      FileUtils.mkdir(root)
+
+      # Create a file in the directory:
+      File.write(File.join(root, "file.txt"), "test")
+
+      # Make a request to the directory app:
+      app = Rack::Lint.new(Rack::Directory.new(root))
+      res = Rack::MockRequest.new(app).get("/")
+      res.must_be :ok?
+
+      # This should not leak the root directory:
+      res.body.wont_include root
+      res.body.wont_include Rack::Utils.escape_html(tmpdir)
+
+      # This is always okay:
+      res.body.must_include "file.txt"
+    end
   end
 end

@@ -237,6 +237,50 @@ describe Rack::Static do
     res.headers['cache-control'].must_equal 'public, max-age=42'
   end
 
+  it "applies :fonts header rules to URL-encoded paths" do
+    res = @header_request.get('/cgi/assets/fonts/font%2Eeot')
+    res.must_be :ok?
+    res.headers['cache-control'].must_equal 'public, max-age=200'
+  end
+
+  it "applies Array header rules to URL-encoded paths" do
+    res = @header_request.get('/cgi/assets/images/image%2Epng')
+    res.must_be :ok?
+    res.headers['cache-control'].must_equal 'public, max-age=300'
+  end
+
+  it "applies Regexp header rules to URL-encoded paths" do
+    res = @header_request.get('/cgi/assets/stylesheets/app%2Ecss')
+    res.must_be :ok?
+    res.headers['cache-control'].must_equal 'public, max-age=600'
+  end
+
+  it "escapes Array rule entries when building regexp" do
+    opts = OPTIONS.merge(header_rules: [
+      [['p.g'], { 'cache-control' => 'public, max-age=999' }]
+    ])
+    request = Rack::MockRequest.new(static(DummyApp.new, opts))
+    # "p.g" should not match "png" since the dot must be literal
+    res = request.get('/cgi/assets/images/image.png')
+    res.must_be :ok?
+    res.headers['cache-control'].must_be_nil
+  end
+
+  it "not allow directory traversal via root prefix bypass" do
+    Dir.mktmpdir do |dir|
+      root = File.join(dir, "root")
+      outside = "#{root}_test"
+      FileUtils.mkdir_p(root)
+      FileUtils.mkdir_p(outside)
+      FileUtils.touch(File.join(outside, "test.txt"))
+
+      app = Rack::Static.new(proc { |env| [403, {}, ""] }, root: dir, urls: ["/root"])
+      res = Rack::MockRequest.new(app).get("/root_test/test.txt")
+
+      res.must_be :forbidden?
+    end
+  end
+
   it "expands the root path upon the middleware initialization" do
     relative_path = STATIC_OPTIONS[:root].sub("#{Dir.pwd}/", '')
     opts = { urls: [""], root: relative_path, index: 'index.html' }
@@ -245,6 +289,69 @@ describe Rack::Static do
       res = request.get("")
       res.must_be :ok?
       res.body.must_match(/index!/)
+    end
+  end
+
+  it "supports urls ending in /" do
+    request = Rack::MockRequest.new(static(DummyApp.new, OPTIONS.merge(urls: ["/cgi/"])))
+    res = request.get("/cgi/test")
+    res.must_be :ok?
+    res.body.must_match(/ruby/)
+  end
+  describe "applies path-specific header rules after path normalization" do
+    SECRET_BODY = "<protected>top secret</protected>".freeze
+
+    def with_normalized_app
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "css"))
+        FileUtils.mkdir_p(File.join(dir, "admin"))
+        File.write(File.join(dir, "admin", "secret.html"), SECRET_BODY)
+
+        opts = {
+          urls: ["/css", "/admin"],
+          root: dir,
+          header_rules: [
+            [:all, { 'cache-control' => 'public, max-age=100' }],
+            ['/admin/', {
+              'cache-control' => 'private, no-store',
+              'x-frame-options' => 'DENY'
+            }]
+          ]
+        }
+
+        yield Rack::MockRequest.new(static(DummyApp.new, opts))
+      end
+    end
+
+    def assert_admin_headers_applied(res)
+      res.must_be :ok?
+      res.body.must_equal SECRET_BODY
+      res.headers['cache-control'].must_equal 'private, no-store'
+      res.headers['x-frame-options'].must_equal 'DENY'
+    end
+
+    it "applies admin header rules for a dot-segment path" do
+      with_normalized_app do |request|
+        assert_admin_headers_applied(request.get("/css/../admin/secret.html"))
+      end
+    end
+
+    it "applies admin header rules for a fully encoded dot-segment path" do
+      with_normalized_app do |request|
+        assert_admin_headers_applied(request.get("/css%2F..%2Fadmin%2Fsecret.html"))
+      end
+    end
+
+    it "applies admin header rules for a mixed encoded dot-segment path" do
+      with_normalized_app do |request|
+        assert_admin_headers_applied(request.get("/foo/..%2Fadmin/secret.html"))
+      end
+    end
+
+    it "applies admin header rules when dot segments are percent-encoded" do
+      with_normalized_app do |request|
+        assert_admin_headers_applied(request.get("/css/%2E%2E/admin/secret.html"))
+      end
     end
   end
 end

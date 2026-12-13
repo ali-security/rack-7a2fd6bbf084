@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'set'
 require 'strscan'
 
 require_relative '../utils'
@@ -31,10 +32,12 @@ module Rack
     Error = BoundaryTooLongError
 
     EOL = "\r\n"
-    MULTIPART = %r|\Amultipart/.*boundary=\"?([^\";,]+)\"?|ni
-    MULTIPART_CONTENT_TYPE = /Content-Type: (.*)#{EOL}/ni
-    MULTIPART_CONTENT_DISPOSITION = /Content-Disposition:(.*)(?=#{EOL}(\S|\z))/ni
-    MULTIPART_CONTENT_ID = /Content-ID:\s*([^#{EOL}]*)/ni
+    FWS = /[ \t]+(?:\r\n[ \t]+)?/ # whitespace with optional folding
+    HEADER_VALUE = "(?:[^\r\n]|\r\n[ \t])*" # anything but a non-folding CRLF
+    MULTIPART = %r|\Amultipart/.*?boundary(\s*)=\"?([^\";,]+)\"?|ni
+    MULTIPART_CONTENT_TYPE = /^Content-Type:#{FWS}?(#{HEADER_VALUE})/ni
+    MULTIPART_CONTENT_DISPOSITION = /^Content-Disposition:#{FWS}?(#{HEADER_VALUE})/ni
+    MULTIPART_CONTENT_ID = /^Content-ID:#{FWS}?(#{HEADER_VALUE})/ni
 
     class Parser
       BUFSIZE = 1_048_576
@@ -44,6 +47,34 @@ module Rack
 
         Tempfile.new(["RackMultipart", extension])
       }
+
+      BOUNDARY_START_LIMIT = 16 * 1024
+      private_constant :BOUNDARY_START_LIMIT
+
+      MIME_HEADER_BYTESIZE_LIMIT = 64 * 1024
+      private_constant :MIME_HEADER_BYTESIZE_LIMIT
+
+      env_int = lambda do |key, val|
+        if str_val = ENV[key]
+          begin
+            val = Integer(str_val, 10)
+          rescue ArgumentError
+            raise ArgumentError, "non-integer value provided for environment variable #{key}"
+          end
+        end
+
+        val
+      end
+
+      BUFFERED_UPLOAD_BYTESIZE_LIMIT = env_int.call("RACK_MULTIPART_BUFFERED_UPLOAD_BYTESIZE_LIMIT", 16 * 1024 * 1024)
+      private_constant :BUFFERED_UPLOAD_BYTESIZE_LIMIT
+
+      bytesize_limit = env_int.call("RACK_MULTIPART_PARSER_BYTESIZE_LIMIT", 10 * 1024 * 1024 * 1024)
+      PARSER_BYTESIZE_LIMIT = bytesize_limit > 0 ? bytesize_limit : nil
+      private_constant :PARSER_BYTESIZE_LIMIT
+
+      CONTENT_DISPOSITION_QUOTED_ESCAPES_LIMIT = env_int.call("RACK_MULTIPART_CONTENT_DISPOSITION_QUOTED_ESCAPES_LIMIT", 8 * 1024)
+      private_constant :CONTENT_DISPOSITION_QUOTED_ESCAPES_LIMIT
 
       class BoundedIO # :nodoc:
         def initialize(io, content_length)
@@ -77,11 +108,78 @@ module Rack
       MultipartInfo = Struct.new :params, :tmp_files
       EMPTY         = MultipartInfo.new(nil, [])
 
+      # Parse the boundary parameter from a multipart content type, following
+      # the media type grammar in RFC 9110 Section 8.3.1:
+      #
+      #   media-type = type "/" subtype parameters
+      #   parameters = *( OWS ";" OWS [ parameter ] )
+      #   parameter  = parameter-name "=" parameter-value
+      #   parameter-value = ( token / quoted-string )
+      #
+      # Returns nil if the content type is not multipart or has no boundary
+      # parameter. Raises Error if the parameters are malformed, the boundary
+      # is empty, or there is more than one boundary parameter.
       def self.parse_boundary(content_type)
-        return unless content_type
-        data = content_type.match(MULTIPART)
-        return unless data
-        data[1]
+        return unless content_type && content_type.match?(/\Amultipart\//ni)
+
+        scanner = StringScanner.new(content_type.b)
+        return unless scanner.skip(/multipart\/[!#$%&'*+\-.^_`|~0-9A-Za-z]+/ni)
+
+        boundary = nil
+        boundary_seen = false
+        ows = /[ \t]*/n
+        # From RFC 9110 Section 5.6.2
+        token = /[!#$%&'*+\-.^_`|~0-9A-Za-z]+/n
+
+        loop do
+          scanner.skip(ows)
+          break if scanner.eos?
+
+          unless scanner.skip(/;/n)
+            raise Error, "invalid parameters in multipart content type"
+          end
+
+          scanner.skip(ows)
+          # Empty parameter, such as in "a=b;;c=d" or a trailing ";".
+          next unless name = scanner.scan(token)
+          is_boundary = name.casecmp?("boundary")
+          # RFC 2231 forms such as boundary*, boundary*0, or boundary*0*. Rack
+          # does not use them, but some parsers (for example Go's
+          # mime.ParseMediaType) prefer them over a plain boundary parameter,
+          # so treat them as boundary parameters when checking for duplicates.
+          is_rfc2231_boundary = !is_boundary && name.match?(/\Aboundary\*/ni)
+
+          unless scanner.skip(/=/n)
+            if is_boundary && scanner.match?(/\s+=/n)
+              raise Error, "whitespace between boundary parameter name and equal sign"
+            end
+            raise Error, "invalid parameter in multipart content type"
+          end
+
+          if scanner.scan(/"((?:[\t \x21\x23-\x5B\x5D-\x7E\x80-\xFF]|\\[\t \x21-\x7E\x80-\xFF])*)"/n)
+            value = scanner[1]
+            value.gsub!(/\\(.)/mn, '\1')
+          elsif !(value = scanner.scan(token))
+            raise Error, "invalid parameter value in multipart content type"
+          end
+
+          next unless is_boundary || is_rfc2231_boundary
+
+          if boundary_seen
+            raise BoundaryTooLongError, "multiple boundary parameters found in multipart content type"
+          end
+          boundary_seen = true
+
+          next unless is_boundary
+
+          if value.empty?
+            raise Error, "empty boundary in multipart content type"
+          end
+
+          boundary = value
+        end
+
+        boundary
       end
 
       def self.parse(io, content_length, content_type, tmpfile, bufsize, qp)
@@ -89,6 +187,10 @@ module Rack
 
         boundary = parse_boundary content_type
         return EMPTY unless boundary
+
+        if PARSER_BYTESIZE_LIMIT && content_length && content_length > PARSER_BYTESIZE_LIMIT
+          raise Error, "multipart Content-Length #{content_length} exceeds limit of #{PARSER_BYTESIZE_LIMIT} bytes"
+        end
 
         if boundary.length > 70
           # RFC 1521 Section 7.2.1 imposes a 70 character maximum for the boundary.
@@ -204,6 +306,10 @@ module Rack
 
         @state = :FAST_FORWARD
         @mime_index = 0
+        @body_retained = nil
+        @retained_size = 0
+        @total_bytes_read = (0 if PARSER_BYTESIZE_LIMIT)
+        @content_disposition_quoted_escapes = 0
         @collector = Collector.new tempfile
 
         @sbuf = StringScanner.new("".dup)
@@ -215,6 +321,7 @@ module Rack
       end
 
       def parse(io)
+        @total_bytes_read &&= nil if io.is_a?(BoundedIO)
         outbuf = String.new
         read_data(io, outbuf)
 
@@ -258,6 +365,12 @@ module Rack
       def read_data(io, outbuf)
         content = io.read(@bufsize, outbuf)
         handle_empty_content!(content)
+        if @total_bytes_read
+          @total_bytes_read += content.bytesize
+          if @total_bytes_read > PARSER_BYTESIZE_LIMIT
+            raise Error, "multipart upload exceeds limit of #{PARSER_BYTESIZE_LIMIT} bytes"
+          end
+        end
         @sbuf.concat(content)
       end
 
@@ -285,6 +398,10 @@ module Rack
 
             # retry for opening boundary
           else
+            # We raise if we don't find the multipart boundary, to avoid unbounded memory
+            # buffering. Note that the actual limit is the higher of 16KB and the buffer size (1MB by default)
+            raise Error, "multipart boundary not found within limit" if @sbuf.string.bytesize > BOUNDARY_START_LIMIT
+
             # no boundary found, keep reading data
             return :want_read
           end
@@ -303,12 +420,18 @@ module Rack
 
       CONTENT_DISPOSITION_MAX_PARAMS = 16
       CONTENT_DISPOSITION_MAX_BYTES = 1536
+      OBS_UNFOLD = /\r\n([ \t])/
+      private_constant :OBS_UNFOLD
       def handle_mime_head
         if @sbuf.scan_until(@head_regex)
           head = @sbuf[1]
           content_type = head[MULTIPART_CONTENT_TYPE, 1]
+          content_type.gsub!(OBS_UNFOLD, '\\1') if content_type
           if (disposition = head[MULTIPART_CONTENT_DISPOSITION, 1]) &&
               disposition.bytesize <= CONTENT_DISPOSITION_MAX_BYTES
+
+            # Implement OBS unfolding (RFC 5322 Section 2.2.3)
+            disposition.gsub!(OBS_UNFOLD, '\\1')
 
             # ignore actual content-disposition value (should always be form-data)
             i = disposition.index(';')
@@ -346,6 +469,11 @@ module Rack
 
                   # stop parsing parameter value if found ending quote
                   break if c == '"'
+
+                  @content_disposition_quoted_escapes += 1
+                  if @content_disposition_quoted_escapes > CONTENT_DISPOSITION_QUOTED_ESCAPES_LIMIT
+                    raise Error, "number of quoted escapes during content disposition parsing exceeds limit"
+                  end
 
                   escaped_char = disposition.slice!(0, 1)
                   if param == 'filename' && escaped_char != '"'
@@ -387,6 +515,7 @@ module Rack
             end
           else
             name = head[MULTIPART_CONTENT_ID, 1]
+            name.gsub!(OBS_UNFOLD, '\\1') if name
           end
 
           if filename_star
@@ -401,16 +530,31 @@ module Rack
             name = filename || "#{content_type || TEXT_PLAIN}[]".dup
           end
 
+          # Mime part head data is retained for both TempfilePart and BufferPart
+          # for the entireity of the parse, even though it isn't used for BufferPart.
+          update_retained_size(head.bytesize)
+
+          # If a filename is given, a TempfilePart will be used, so the body will
+          # not be buffered in memory. However, if a filename is not given, a BufferPart
+          # will be used, and the body will be buffered in memory.
+          @body_retained = !filename
+
           @collector.on_mime_head @mime_index, head, filename, content_type, name
           @state = :MIME_BODY
         else
-          :want_read
+          # We raise if the mime part header is too large, to avoid unbounded memory
+          # buffering. Note that the actual limit is the higher of 64KB and the buffer size (1MB by default)
+          raise Error, "multipart mime part header too large" if @sbuf.rest.bytesize > MIME_HEADER_BYTESIZE_LIMIT
+
+          @sbuf.string = @sbuf.rest
+          return :want_read
         end
       end
 
       def handle_mime_body
         if (body_with_boundary = @sbuf.check_until(@body_regex)) # check but do not advance the pointer yet
           body = body_with_boundary.sub(@body_regex_at_end, '') # remove the boundary from the string
+          update_retained_size(body.bytesize) if @body_retained
           @collector.on_mime_body @mime_index, body
           @sbuf.pos += body.length + 2 # skip \r\n after the content
           @state = :CONSUME_TOKEN
@@ -419,11 +563,20 @@ module Rack
           # Save what we have so far
           if @rx_max_size < @sbuf.rest_size
             delta = @sbuf.rest_size - @rx_max_size
-            @collector.on_mime_body @mime_index, @sbuf.peek(delta)
+            body = @sbuf.peek(delta)
+            update_retained_size(body.bytesize) if @body_retained
+            @collector.on_mime_body @mime_index, body
             @sbuf.pos += delta
-            @sbuf.string = @sbuf.rest
           end
+          @sbuf.string = @sbuf.rest
           :want_read
+        end
+      end
+
+      def update_retained_size(size)
+        @retained_size += size
+        if @retained_size > BUFFERED_UPLOAD_BYTESIZE_LIMIT
+          raise Error, "multipart data over retained size limit"
         end
       end
 
@@ -483,13 +636,27 @@ module Rack
         body.force_encoding(encoding)
       end
 
+      ENCODING_NAMES = Set.new(Encoding.name_list.map(&:downcase)).freeze
+      private_constant :ENCODING_NAMES
+
       # Return the related Encoding object. However, because
       # enc is submitted by the user, it may be invalid, so
       # use a binary encoding in that case.
       def find_encoding(enc)
-        Encoding.find enc
-      rescue ArgumentError
-        Encoding::BINARY
+        if respect_requested_encoding?(enc)
+          begin
+            Encoding.find(enc)
+          rescue ArgumentError
+            nil
+          end
+        end || Encoding::BINARY
+      end
+
+      # Whether to respect the given encoding (given as a string). If a
+      # requested encoding is not respected, binary encoding is used.
+      # The string may be nil or in any encoding, so compare it as bytes.
+      def respect_requested_encoding?(encoding_string)
+        ENCODING_NAMES.include?(encoding_string.to_s.b.downcase(:ascii))
       end
 
       def handle_empty_content!(content)

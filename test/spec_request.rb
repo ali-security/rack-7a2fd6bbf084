@@ -148,23 +148,47 @@ class RackRequestTest < Minitest::Spec
 
     req = make_request \
       Rack::MockRequest.env_for("/", "HTTP_HOST" => "♡.com")
-    req.host.must_equal "♡.com"
-    req.hostname.must_equal "♡.com"
+    req.host.must_be_nil
+    req.hostname.must_be_nil
+
+    # Punycode conversion of ♡.com
+    req = make_request \
+      Rack::MockRequest.env_for("/", "HTTP_HOST" => "xn--c6h.com")
+    req.host.must_equal "xn--c6h.com"
+    req.hostname.must_equal "xn--c6h.com"
 
     req = make_request \
       Rack::MockRequest.env_for("/", "HTTP_HOST" => "♡.com:80")
-    req.host.must_equal "♡.com"
-    req.hostname.must_equal "♡.com"
+    req.host.must_be_nil
+    req.hostname.must_be_nil
+
+    # Punycode conversion of ♡.com:80
+    req = make_request \
+      Rack::MockRequest.env_for("/", "HTTP_HOST" => "xn--c6h.com:80")
+    req.host.must_equal "xn--c6h.com"
+    req.hostname.must_equal "xn--c6h.com"
 
     req = make_request \
       Rack::MockRequest.env_for("/", "HTTP_HOST" => "nic.谷歌")
-    req.host.must_equal "nic.谷歌"
-    req.hostname.must_equal "nic.谷歌"
+    req.host.must_be_nil
+    req.hostname.must_be_nil
+
+    # Punycode conversion of nic.谷歌
+    req = make_request \
+      Rack::MockRequest.env_for("/", "HTTP_HOST" => "nic.xn--flw351e")
+    req.host.must_equal "nic.xn--flw351e"
+    req.hostname.must_equal "nic.xn--flw351e"
 
     req = make_request \
       Rack::MockRequest.env_for("/", "HTTP_HOST" => "nic.谷歌:80")
-    req.host.must_equal "nic.谷歌"
-    req.hostname.must_equal "nic.谷歌"
+    req.host.must_be_nil
+    req.hostname.must_be_nil
+
+    # Punycode conversion of nic.谷歌:80
+    req = make_request \
+      Rack::MockRequest.env_for("/", "HTTP_HOST" => "nic.xn--flw351e:80")
+    req.host.must_equal "nic.xn--flw351e"
+    req.hostname.must_equal "nic.xn--flw351e"
 
     req = make_request \
       Rack::MockRequest.env_for("/", "HTTP_HOST" => "technically_invalid.example.com")
@@ -580,6 +604,28 @@ class RackRequestTest < Minitest::Spec
     req.host_with_port.must_equal "example.com:9292"
   end
 
+  it "does not leak invalid Host through host_with_port; base_url uses SERVER_NAME" do
+    %w[evil.com@attacker evil.com/path evil.com#frag evil.com?x=1].each do |host|
+      req = make_request \
+        Rack::MockRequest.env_for("/", "HTTP_HOST" => host)
+      req.host.must_be_nil
+      req.host_with_port.must_be_nil
+      req.base_url.must_equal "http://example.org"
+      req.url.must_equal "http://example.org/"
+    end
+
+    req = make_request \
+      Rack::MockRequest.env_for("/", "HTTP_HOST" => "good.example", "HTTP_X_FORWARDED_HOST" => "evil.com@attacker")
+    req.host.must_be_nil
+    req.host_with_port.must_be_nil
+    req.base_url.must_equal "http://example.org"
+
+    req = make_request \
+      Rack::MockRequest.env_for("/", "HTTP_HOST" => "evil.com@attacker", "SERVER_PORT" => "9292")
+    req.host_with_port.must_be_nil
+    req.base_url.must_equal "http://example.org:9292"
+  end
+
   it "parse the query string" do
     request = make_request(Rack::MockRequest.env_for("/?foo=bar&quux=bla&nothing&empty="))
     request.query_string.must_equal "foo=bar&quux=bla&nothing&empty="
@@ -778,7 +824,7 @@ class RackRequestTest < Minitest::Spec
   it "safely accepts POST requests with empty body" do
     mr = Rack::MockRequest.env_for("/",
       "REQUEST_METHOD" => "POST",
-      "CONTENT_TYPE"   => "multipart/form-data, boundary=AaB03x",
+      "CONTENT_TYPE"   => "multipart/form-data; boundary=AaB03x",
       "CONTENT_LENGTH" => '0',
       :input => nil)
 
@@ -794,6 +840,84 @@ class RackRequestTest < Minitest::Spec
       Rack::MockRequest.env_for("/",
         'REQUEST_METHOD' => 'POST', :input => "foo=bar&quux=bla\0")
     req.POST.must_equal "foo" => "bar", "quux" => "bla"
+  end
+
+  it "limit POST body read to bytesize_limit when parsing url-encoded data" do
+    # Create a mock input that tracks read calls
+    reads = []
+    mock_input = Object.new
+    mock_input.define_singleton_method(:read) do |len=nil|
+      reads << len
+      # Return mutable string
+      "foo=bar".dup
+    end
+
+    request = make_request \
+      Rack::MockRequest.env_for("/",
+        'REQUEST_METHOD' => 'POST',
+        'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+        'rack.input' => mock_input)
+
+    request.POST.must_equal "foo" => "bar"
+
+    # Verify read was called with a limit (bytesize_limit + 2), not nil
+    reads.size.must_equal 1
+    reads.first.wont_be_nil
+    reads.first.must_equal(request.send(:query_parser).bytesize_limit + 2)
+  end
+
+  it "handle nil return from rack.input.read when parsing url-encoded data" do
+    # Simulate an input that returns nil on read
+    mock_input = Object.new
+    mock_input.define_singleton_method(:read) do |len=nil|
+      nil
+    end
+
+    request = make_request \
+      Rack::MockRequest.env_for("/",
+        'REQUEST_METHOD' => 'POST',
+        'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+        'rack.input' => mock_input)
+
+    # Should handle nil gracefully and return empty hash
+    request.POST.must_equal({})
+  end
+
+  it "truncate POST body at bytesize_limit when parsing url-encoded data" do
+    # Create input larger than limit
+    large_body = "a=1&" * 1000000  # Very large body
+
+    request = make_request \
+      Rack::MockRequest.env_for("/",
+        'REQUEST_METHOD' => 'POST',
+        'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+        :input => large_body)
+
+    # Should parse only up to the limit without reading entire body into memory
+    # The actual parsing may fail due to size limit, which is expected
+    proc { request.POST }.must_raise Rack::QueryParser::QueryLimitError
+  end
+
+  it "clean up Safari's ajax POST body with limited read" do
+    # Verify Safari null-byte cleanup still works with bounded read
+    reads = []
+    mock_input = Object.new
+    mock_input.define_singleton_method(:read) do |len=nil|
+      reads << len
+      # Return mutable string (dup ensures it's not frozen)
+      "foo=bar\0".dup
+    end
+
+    request = make_request \
+      Rack::MockRequest.env_for("/",
+        'REQUEST_METHOD' => 'POST',
+        'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+        'rack.input' => mock_input)
+
+    request.POST.must_equal "foo" => "bar"
+
+    # Verify bounded read was used
+    reads.first.wont_be_nil
   end
 
   it "return values for the keys in the order given from values_at" do
@@ -1215,7 +1339,7 @@ content-transfer-encoding: base64\r
 --AaB03x--\r
 EOF
     req = make_request Rack::MockRequest.env_for("/",
-                      "CONTENT_TYPE" => "multipart/form-data, boundary=AaB03x",
+                      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
                       "CONTENT_LENGTH" => input.size,
                       :input => input)
 
@@ -1254,7 +1378,7 @@ content-transfer-encoding: base64
 --AaB03x--
 EOF
     req = make_request Rack::MockRequest.env_for("/",
-                      "CONTENT_TYPE" => "multipart/form-data, boundary=AaB03x",
+                      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
                       "CONTENT_LENGTH" => input.size,
                       :input => input)
 
@@ -1278,7 +1402,7 @@ content-transfer-encoding: base64\r
 --AaB03x--\r
 EOF
     req = make_request Rack::MockRequest.env_for("/",
-                      "CONTENT_TYPE" => "multipart/form-data, boundary=AaB03x",
+                      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
                       "CONTENT_LENGTH" => input.size,
                       :input => input)
 
@@ -1309,7 +1433,7 @@ EOF
 EOF
     mr = Rack::MockRequest.env_for(
       "/",
-      "CONTENT_TYPE" => "multipart/form-data, boundary=AaB03x",
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
       "CONTENT_LENGTH" => input.size,
       :input => input
     )
@@ -1392,7 +1516,7 @@ content-disposition: form-data; name="mean"; filename="mean"\r
 --AaB03x--\r
 EOF
     req = make_request Rack::MockRequest.env_for("/",
-                      "CONTENT_TYPE" => "multipart/form-data, boundary=AaB03x",
+                      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
                       "CONTENT_LENGTH" => input.size,
                       :input => input)
 
@@ -1418,7 +1542,7 @@ content-transfer-encoding: base64\r
 --AaB03x--\r
 EOF
     env = Rack::MockRequest.env_for("/",
-                          "CONTENT_TYPE" => "multipart/form-data, boundary=AaB03x",
+                          "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
                           "CONTENT_LENGTH" => input.size,
                           :input => input)
     req = make_request(env)
@@ -1432,7 +1556,7 @@ EOF
 content-disposition: form-data; name="huge"; filename="huge"\r
 EOF
     req = make_request Rack::MockRequest.env_for("/",
-                      "CONTENT_TYPE" => "multipart/form-data, boundary=AaB03x",
+                      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
                       "CONTENT_LENGTH" => input.size,
                       :input => input)
 
@@ -1445,7 +1569,7 @@ content-disposition: form-data; name="huge"; filename="huge"\r
 foo\r
 EOF
     req = make_request Rack::MockRequest.env_for("/",
-                      "CONTENT_TYPE" => "multipart/form-data, boundary=AaB03x",
+                      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
                       "CONTENT_LENGTH" => input.size,
                       :input => input)
 
@@ -1458,7 +1582,7 @@ content-disposition: form-data; name="huge"; filename="huge"\r
 foo\r
 EOF
     req = make_request Rack::MockRequest.env_for("/",
-                      "CONTENT_TYPE" => "multipart/form-data, boundary=AaB03x",
+                      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
                       "CONTENT_LENGTH" => input.size,
                       :input => input)
 
@@ -1471,7 +1595,7 @@ EOF
 content-disposition: form-data; name="huge"; filename="huge"\r
 EOF
     req = make_request Rack::MockRequest.env_for("/",
-                      "CONTENT_TYPE" => "multipart/form-data, boundary=AaB03x",
+                      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
                       "CONTENT_LENGTH" => input.size,
                       :input => input)
 
@@ -1490,7 +1614,7 @@ foo\r
 --AaB03x--\r
 EOF
     req = make_request Rack::MockRequest.env_for("/",
-                      "CONTENT_TYPE" => "multipart/related, boundary=AaB03x",
+                      "CONTENT_TYPE" => "multipart/related; boundary=AaB03x",
                       "CONTENT_LENGTH" => input.size,
                       :input => input)
 
@@ -1508,7 +1632,7 @@ content-type: application/octet-stream\r
 EOF
 
         req = make_request Rack::MockRequest.env_for("/",
-                          "CONTENT_TYPE" => "multipart/form-data, boundary=AaB03x",
+                          "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
                           "CONTENT_LENGTH" => input.size,
                           :input => input)
 
@@ -1556,7 +1680,7 @@ content-transfer-encoding: base64\r
 EOF
     input.force_encoding(Encoding::ASCII_8BIT)
     res = Rack::MockRequest.new(Rack::Lint.new(app)).get "/",
-      "CONTENT_TYPE" => "multipart/form-data, boundary=AaB03x",
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
       "CONTENT_LENGTH" => input.size.to_s, "rack.input" => StringIO.new(input)
 
     res.must_be :ok?
@@ -1910,6 +2034,9 @@ EOF
 
   class NonDelegate < Rack::Request
     def delegate?; false; end
+    def query_parser
+      Rack::QueryParser.make_default(Rack::Utils.param_depth_limit, bytesize_limit: 2**30)
+    end
   end
 
   def make_request(env)
@@ -1931,6 +2058,10 @@ EOF
       end
 
       def delegate?; true; end
+
+      def query_parser
+        Rack::QueryParser.make_default(Rack::Utils.param_depth_limit, bytesize_limit: 2**30)
+      end
     end
 
     def make_request(env)
