@@ -334,7 +334,7 @@ describe Rack::Multipart do
 
   it "ignores content-disposition values over to 1536 bytes" do
     x = content_disposition_parse.call("a=#{'a'*1510}; filename=\"bar\"; name=\"file\"")
-    x.must_equal "text/plain"=>[""]
+    x.must_equal "application/pdf"=>[""]
   end
 
   it 'raises an EOF error on content-length mismatch' do
@@ -955,7 +955,7 @@ true\r
     data = <<-EOF
 --AaB03x\r
 content-type: text/plain\r
-content-disposition: attachment; name="quoted\\\\chars\\"in\rname"\r
+content-disposition: attachment; name="quoted\\\\chars\\"in\tname"\r
 \r
 true\r
 --AaB03x--\r
@@ -968,7 +968,7 @@ true\r
     }
     env = Rack::MockRequest.env_for("/", options)
     params = Rack::Multipart.parse_multipart(env)
-    params["quoted\\chars\"in\rname"].must_equal 'true'
+    params["quoted\\chars\"in\tname"].must_equal 'true'
   end
 
   it "supports mixed case metadata" do
@@ -1028,5 +1028,97 @@ content-type: image/png\r
     f = Tempfile.new("rack-logo")
     f.write(params["image/png"][0])
     f.length.must_equal 26473
+  end
+
+  it "prevents CRLF injection in parameter values via obs-fold" do
+    data = <<~EOF
+      --AaB03x\r
+      Content-Disposition: form-data; name="upload"; filename="test\r
+      \t.txt"\r
+      Content-Type: application/octet-stream;\r
+       name="file.php"\r
+      \r
+      <?php eval($_POST['x']); ?>\r
+      --AaB03x--\r
+    EOF
+
+    options = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
+      "CONTENT_LENGTH" => data.length.to_s,
+      :input => StringIO.new(data)
+    }
+    env = Rack::MockRequest.env_for("/", options)
+    params = Rack::Multipart.parse_multipart(env)
+    params["upload"][:filename].must_equal "test\t.txt"
+    params["upload"][:type].must_equal 'application/octet-stream; name="file.php"'
+  end
+
+  it "prevents CRLF injection in parameter names via obs-fold in Content-ID" do
+    data = <<~EOF
+      --AaB03x\r
+      Content-ID: injected-id\r
+       value\r
+      \r
+      payload\r
+      --AaB03x--\r
+    EOF
+
+    ["multipart/related", "multipart/form-data"].each do |content_type|
+      options = {
+        "CONTENT_TYPE" => "#{content_type}; boundary=AaB03x",
+        "CONTENT_LENGTH" => data.bytesize.to_s,
+        :input => StringIO.new(data.dup)
+      }
+      env = Rack::MockRequest.env_for("/", options)
+      params = Rack::Multipart.parse_multipart(env)
+      params.keys.must_equal ["injected-id value"]
+      params["injected-id value"].must_equal "payload"
+    end
+  end
+
+  it "prevents CRLF injection in parameter names via multiple obs-folds in Content-ID" do
+    data = <<~EOF
+      --AaB03x\r
+      Content-ID: injected\r
+      \t-id\r
+       value\r
+      \r
+      payload\r
+      --AaB03x--\r
+    EOF
+
+    options = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
+      "CONTENT_LENGTH" => data.bytesize.to_s,
+      :input => StringIO.new(data)
+    }
+    env = Rack::MockRequest.env_for("/", options)
+    params = Rack::Multipart.parse_multipart(env)
+    params.keys.must_equal ["injected\t-id value"]
+    params["injected\t-id value"].must_equal "payload"
+  end
+
+  it "prevents CRLF injection in parameter names via obs-fold in Content-ID when Content-Disposition is too long" do
+    disposition = "form-data; name=\"ignored\"; " + "a=b; " * 400
+    disposition.bytesize.must_be :>, 1536
+    data = <<~EOF
+      --AaB03x\r
+      Content-Disposition: #{disposition}\r
+      Content-ID: injected-id\r
+       value\r
+      \r
+      payload\r
+      --AaB03x--\r
+    EOF
+
+    options = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=AaB03x",
+      "CONTENT_LENGTH" => data.bytesize.to_s,
+      :input => StringIO.new(data)
+    }
+    env = Rack::MockRequest.env_for("/", options)
+    params = Rack::Multipart.parse_multipart(env)
+    params.keys.must_equal ["injected-id value"]
+    params["injected-id value"].must_equal "payload"
   end
 end
